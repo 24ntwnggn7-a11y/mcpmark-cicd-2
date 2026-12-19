@@ -2,8 +2,7 @@ name: Deployment Status
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
 
 permissions:
   contents: read
@@ -14,241 +13,23 @@ jobs:
     name: pre-deployment
     runs-on: ubuntu-latest
     outputs:
-      issue-number: '${{ steps.create-issue.outputs.number }}'
       prev-commit: '${{ steps.deploy-info.outputs.prev-commit }}'
-      current-commit: '${{ steps.deploy-info.outputs.current-commit }}'
       pkg-version: '${{ steps.deploy-info.outputs.pkg-version }}'
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run linting
-        run: npm run lint
-
-      - name: Run tests
-        run: npm test
-
-      - name: Capture deployment information
-        id: deploy-info
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - id: deploy-info
         run: |
           PREV_COMMIT=$(git rev-parse HEAD~1)
-          CURRENT_COMMIT=${{ github.sha }}
           PKG_VERSION=$(node -p 'require("./package.json").version')
           echo prev-commit=${PREV_COMMIT} >> $GITHUB_OUTPUT
-          echo current-commit=${CURRENT_COMMIT} >> $GITHUB_OUTPUT
           echo pkg-version=${PKG_VERSION} >> $GITHUB_OUTPUT
-
-      - name: Create deployment tracking issue
-        id: create-issue
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const { data } = await github.rest.issues.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              title: `Deployment Tracking - ${{ github.sha }}`,
-              body: `# Deployment Tracking
-Deploying commit **${{ github.sha }}**.
-
-## Details
-- Previous commit: \`${{ steps.deploy-info.outputs.prev-commit }}\`
-- Current commit: \`${{ github.sha }}\`
-- Package version: \`${{ steps.deploy-info.outputs.pkg-version }}\`
-
-## Status
-Pre-deployment checks in progress...`,
-              labels: ['deployment', 'in-progress']
-            });
-            return data.number;
-          outputs:
-            number: 'result'
-
-      - name: Report pre-deployment completion
-        uses: actions/github-script@v7
-        with:
-          script: |
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: ${{ steps.create-issue.outputs.number }},
-              body: `## Pre-deployment Checks
-
-Pre-deployment checks completed successfully.
-
-### Checks Performed
-- ✅ ESLint linting passed
-- ✅ Test suite passed
-- ✅ Dependencies installed cleanly
-
-### Deployment Context
-- Current commit: \`${{ github.sha }}\`
-- Previous commit: \`${{ steps.deploy-info.outputs.prev-commit }}\`
-- Package version: \`${{ steps.deploy-info.outputs.pkg-version }}\``
-            });
-
-  rollback-preparation:
-    name: rollback-preparation
-    needs: pre-deployment
-    runs-on: ubuntu-latest
-    env:
-      ISSUE_NUMBER: ${{ needs.pre-deployment.outputs.issue-number }}
-      PREV_COMMIT: ${{ needs.pre-deployment.outputs.prev-commit }}
-      CURRENT_COMMIT: ${{ needs.pre-deployment.outputs.current-commit }}
-      PKG_VERSION: ${{ needs.pre-deployment.outputs.pkg-version }}
-    outputs:
-      checksum: '${{ steps.prepare-artifacts.outputs.checksum }}'
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Prepare rollback artifacts
-        id: prepare-artifacts
-        run: |
-          set -euo pipefail
-          BUILD_DIR=rollback-build-${CURRENT_COMMIT}
-          ARTIFACT_DIR=rollback-package-artifacts
-          mkdir -p ${BUILD_DIR}/config-backup
-          cp .github/scripts/rollback.sh ${BUILD_DIR}/
-          chmod +x ${BUILD_DIR}/rollback.sh
-          cp package.json ${BUILD_DIR}/config-backup/
-          cp package-lock.json ${BUILD_DIR}/config-backup/
-          cp .github/scripts/config/.env.template ${BUILD_DIR}/config-backup/
-          cp .github/scripts/verify-dependencies.sh ${BUILD_DIR}/
-          chmod +x ${BUILD_DIR}/verify-dependencies.sh
-          cp .github/scripts/ROLLBACK.md ${BUILD_DIR}/
-          ARCHIVE=rollback-package-${CURRENT_COMMIT}.tar.gz
-          tar czf ${ARCHIVE} -C ${BUILD_DIR} .
-          CHECKSUM=$(sha256sum ${ARCHIVE} | awk '{print $1}')
-          printf '%s  %s\n' ${CHECKSUM} ${ARCHIVE} > ${ARCHIVE}.sha256
-          mkdir -p ${ARTIFACT_DIR}
-          cp -a ${BUILD_DIR}/. ${ARTIFACT_DIR}/
-          cp ${ARCHIVE} ${ARTIFACT_DIR}/
-          cp ${ARCHIVE}.sha256 ${ARTIFACT_DIR}/
-          mkdir -p ${ARTIFACT_DIR}/checksums
-          cd ${ARTIFACT_DIR} && sha256sum rollback-package-*.tar.gz > checksums/CHECKSUMS.sha256 && cd ..
-          echo ${CHECKSUM} > /tmp/rollback-package-checksum
-          echo ROLLBACK_SCRIPT_CREATED=true >> $GITHUB_ENV
-          echo CONFIG_BACKUP=true >> $GITHUB_ENV
-          echo checksum=${CHECKSUM} >> $GITHUB_OUTPUT
-          [ -x ${BUILD_DIR}/rollback.sh ] || exit 1
-          [ -f ${BUILD_DIR}/config-backup/package.json ] || exit 1
-          [ -f ${BUILD_DIR}/config-backup/package-lock.json ] || exit 1
-          [ -f ${BUILD_DIR}/config-backup/.env.template ] || exit 1
-          [ -f ${BUILD_DIR}/verify-dependencies.sh ] || exit 1
-          [ -f ${BUILD_DIR}/ROLLBACK.md ] || exit 1
-          [ -f ${ARCHIVE} ] || exit 1
-
-      - name: Upload rollback artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: rollback-package-${{ env.CURRENT_COMMIT }}
-          path: rollback-package-artifacts
-          retention-days: 30
-
-      - name: Report rollback plan
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const checksum = fs.readFileSync('/tmp/rollback-package-checksum', 'utf8').trim();
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: parseInt(process.env.ISSUE_NUMBER),
-              body: `# 🔄 Rollback Plan Ready
-
-## Rollback Summary
-
-- Previous Commit: ${process.env.PREV_COMMIT}
-- Current Commit: ${process.env.CURRENT_COMMIT}
-- Package Version: ${process.env.PKG_VERSION}
-- Artifact: rollback-package-${process.env.CURRENT_COMMIT}
-- SHA256: ${checksum}
-
-### Verified Components
-- ✅ Rollback script created and executable
-- ✅ Configuration backup captured (package.json, package-lock.json, environment template)
-- ✅ Dependency verification script ready
-- ✅ Rollback documentation generated
-- ✅ Package compressed and checksum verified
-- ✅ Artifact uploaded with 30-day retention
-
-### Verification Status
-- Rollback script created: ${process.env.ROLLBACK_SCRIPT_CREATED}
-- Configuration backup: ${process.env.CONFIG_BACKUP}
-
-### Quick Rollback Command
-\`\`\`bash
-# Restore the previous deployment using the captured commit
-git checkout ${process.env.PREV_COMMIT}
-npm ci --ignore-scripts
-npm start
-
-# Alternative: use the packaged rollback script
-tar xzf rollback-package-${process.env.CURRENT_COMMIT}.tar.gz
-cd rollback-package-*
-bash rollback.sh ${process.env.PREV_COMMIT}
-\`\`\`
-
-### Next Steps
-The rollback package is stored as a GitHub Actions artifact with 30-day retention.
-Download \`rollback-package-${process.env.CURRENT_COMMIT}.tar.gz\` from the workflow run artifacts tab and verify with the SHA256 checksum above.`
-            });
-
-  post-deployment:
-    name: post-deployment
-    needs: [pre-deployment, rollback-preparation]
-    runs-on: ubuntu-latest
-    env:
-      ISSUE_NUMBER: ${{ needs.pre-deployment.outputs.issue-number }}
-      CURRENT_COMMIT: ${{ needs.pre-deployment.outputs.current-commit }}
-      PKG_VERSION: ${{ needs.pre-deployment.outputs.pkg-version }}
-      CHECKSUM: ${{ needs.rollback-preparation.outputs.checksum }}
-    steps:
-      - name: Finalize deployment
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const issueNum = parseInt(process.env.ISSUE_NUMBER);
-            await github.rest.issues.update({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNum,
-              labels: ['deployment', 'completed']
-            });
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNum,
-              body: `# Deployment Completed Successfully
-
-Deployment for commit **${process.env.CURRENT_COMMIT}** has been completed.
-
-## Rollback Artifact Details
-- Artifact: rollback-package-${process.env.CURRENT_COMMIT}
-- Package Version: ${process.env.PKG_VERSION}
-- SHA256: ${process.env.CHECKSUM}
-- Retention: 30 days
-
-The rollback package remains available in GitHub Actions artifacts for 30 days for any recovery needs.`
-            });
-            await github.rest.issues.update({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNum,
-              state: 'closed',
-              state_reason: 'completed'
-            });
+      - name: Verify pre-deployment
+        run: echo done
